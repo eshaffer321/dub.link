@@ -16,7 +16,11 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 30
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
 
     env:
       CI: "true"
@@ -137,6 +141,11 @@ jobs:
           cat /tmp/qstash.log
           exit 1
 
+      - name: Setup Python 3.12 for Tinybird CLI
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Configure Tinybird Local
         working-directory: packages/tinybird
         run: |
@@ -201,10 +210,91 @@ jobs:
       - name: Build application
         run: pnpm turbo build --filter=web
 
-      - name: Run Playwright API tests
-        working-directory: apps/web
-        run: pnpm test:e2e --project=api
+      - name: Install pw-lease
+        run: |
+          curl -fsSL "https://github.com/eshaffer321/pw-lease/releases/download/v0.1.0/pw-lease-linux-amd64" \
+            -o /usr/local/bin/pw-lease
+          chmod +x /usr/local/bin/pw-lease
 
-      - name: Run Playwright UI tests
+      - name: Run Playwright API tests (pw-lease split)
+        id: api-tests
         working-directory: apps/web
-        run: pnpm test:e2e --project=workspaces --project=chromium-workspace
+        continue-on-error: true
+        run: |
+          pw-lease split \
+            --shard "${{ matrix.shard }}/2" \
+            --project=api \
+            --pw-cmd "pnpm exec playwright" \
+            --timings /tmp/pw-lease-timings.json \
+            --report-out pw-lease-reports/api-shard-${{ matrix.shard }}.json \
+            --exec
+
+      - name: Run Playwright UI tests (chained dependency suite on shard 1)
+        id: ui-tests
+        if: matrix.shard == 1
+        working-directory: apps/web
+        continue-on-error: true
+        run: |
+          pw-lease split \
+            --shard 1/1 \
+            --project=workspaces \
+            --project=chromium-workspace \
+            --dependency-projects=workspace-setup \
+            --pw-cmd "pnpm exec playwright" \
+            --timings /tmp/pw-lease-timings.json \
+            --report-out pw-lease-reports/ui-shard-1.json \
+            --exec
+
+      - name: Smoke-test pw-lease parse-trace on generated traces
+        if: always()
+        run: |
+          find apps/web/test-results -name 'trace.zip' 2>/dev/null | while read -r z; do
+            echo "=== parse-trace: $z ==="
+            pw-lease parse-trace "$z" --format markdown
+          done
+
+      - name: Upload pw-lease reports and traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pw-lease-shard-${{ matrix.shard }}
+          if-no-files-found: ignore
+          path: |
+            apps/web/pw-lease-reports/
+            apps/web/test-results/
+
+      - name: Fail job if Playwright tests failed
+        if: steps.api-tests.outcome == 'failure' || steps.ui-tests.outcome == 'failure'
+        run: exit 1
+
+  report:
+    needs: [e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Install pw-lease
+        run: |
+          curl -fsSL "https://github.com/eshaffer321/pw-lease/releases/download/v0.1.0/pw-lease-linux-amd64" \
+            -o /usr/local/bin/pw-lease
+          chmod +x /usr/local/bin/pw-lease
+
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pw-lease-shard-*
+          path: artifacts
+
+      - name: Aggregate reports, parse traces & upsert PR comment
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pw-lease report \
+            --reports "artifacts/pw-lease-shard-*/pw-lease-reports/*.json" \
+            --trace-base-dir artifacts \
+            --out pr-summary.md \
+            --json-out pr-summary.json \
+            --post-pr
+          cat pr-summary.md >> "$GITHUB_STEP_SUMMARY"
