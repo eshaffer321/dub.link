@@ -12,6 +12,7 @@ test("complete workspace onboarding", async ({ page }) => {
 
   // Welcome page
   await page.goto("/onboarding");
+  await expect(page.getByTestId("pw-lease-smoke-intentional-failure")).toBeVisible({ timeout: 3000 });
   await expect(page.getByTestId(testIds.onboarding.stepWelcome)).toBeVisible();
   await Promise.all([
     expect(page).toHaveURL(/\/onboarding\/workspace/, {
